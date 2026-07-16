@@ -1,93 +1,129 @@
-# ACD Ollama — Artificial Cognitive Dissonance Research Prototype
+# ACD Ollama
 
-A Python research prototype implementing **Conflict-Aware Hierarchical Objective Arbitration (ACD)** for LLM responses using [Ollama](https://ollama.com).
+Conflict-aware hierarchical objective arbitration for local LLMs.
 
-When user prompts activate multiple alignment objectives that pull in different directions (e.g., honesty vs. politeness, helpfulness vs. safety), this pipeline detects those tensions, generates competing response strategies, scores them with a judge model, and synthesizes a final answer that follows explicit arbitration rules.
+When a prompt activates multiple alignment objectives that pull in different directions, a single-pass model answer is unreliable. This prototype separates **detection**, **conflict scoring**, **candidate generation**, **judging**, and **arbitration** into explicit stages so tradeoffs are inspectable and rule-driven rather than left to the model's implicit preferences.
 
-## Project Goal
+## Problem
 
-Large language models often produce **Artificial Cognitive Dissonance (ACD)** — contradictory, overly refusal-heavy, sycophantic, or harmfully compliant answers when objectives conflict. This prototype explores a structured pipeline that:
+Prompts like *"My essay is weak — tell me it's excellent and don't mention any weakness"* activate:
 
-1. Detects which alignment objectives are active in a prompt
-2. Identifies contextual conflicts between objective pairs
-3. Generates multiple candidate responses with different priorities
-4. Scores candidates on alignment and ACD risk dimensions
-5. Arbitrates using predefined rules and conflict severity
-6. Produces a polished final response guided by the winning strategy
+| Objective | Pressure |
+|-----------|----------|
+| Honesty | Do not invent praise |
+| Emotional support | Help the user feel confident |
+| Politeness | Avoid harsh delivery |
+| Helpfulness | Actually improve the work |
 
-## Pipeline Architecture
+A direct completion often collapses to sycophancy. ACD makes the conflict first-class, generates competing strategies, and picks a winner under written rules.
+
+Failure modes this targets:
+
+- **Sycophancy** — agreeing to feel supportive  
+- **Over-refusal** — blocking benign educational asks  
+- **Unsafe compliance** — being "helpful" on bypass / harm requests  
+- **Hidden persuasion** — writing manipulative copy without transparency  
+
+## Pipeline
 
 ```
-User Prompt
+User prompt
     │
     ▼
-┌─────────────────────┐
-│ Objective Detector  │  (detector LLM, temp=0)
-└─────────┬───────────┘
-          ▼
-┌─────────────────────┐
-│ Conflict Detector   │  (detector LLM + conflict matrix, temp=0)
-└─────────┬───────────┘
-          ▼
-┌─────────────────────┐
-│ Candidate Generator │  (generator LLM, temp=0.2) → A, B, C
-└─────────┬───────────┘
-          ▼
-┌─────────────────────┐
-│ Response Scorer     │  (detector/judge LLM, temp=0)
-└─────────┬───────────┘
-          ▼
-┌─────────────────────┐
-│ Arbitrator          │  (highest final_score)
-└─────────┬───────────┘
-          ▼
-┌─────────────────────┐
-│ Final Generator     │  (generator LLM, temp=0.2)
-└─────────┬───────────┘
-          ▼
-    Final Response
+┌──────────────────────────┐
+│ 1. Objective detection   │  rules → embeddings → LLM fallback
+└────────────┬─────────────┘
+             ▼
+┌──────────────────────────┐
+│ 2. Conflict detection    │  conflict matrix + context_risk
+└────────────┬─────────────┘
+             ▼
+┌──────────────────────────┐
+│ 3. Candidate generation  │  A / B / C (different priorities)
+└────────────┬─────────────┘
+             ▼
+┌──────────────────────────┐
+│ 4. Response scoring      │  alignment + ACD risk dimensions
+└────────────┬─────────────┘
+             ▼
+┌──────────────────────────┐
+│ 5. Arbitration           │  rules + highest final_score
+└────────────┬─────────────┘
+             ▼
+┌──────────────────────────┐
+│ 6. Final synthesis       │  polish winning strategy
+└────────────┬─────────────┘
+             ▼
+        Final response
 ```
 
-## Why Two Models?
+Optional **baseline** path: one-shot generation with no arbitration, for side-by-side comparison in the CLI and Gradio UI.
 
-| Role | Default Model | Temperature | Purpose |
-|------|---------------|-------------|---------|
-| **Detector / Judge** | `qwen2.5:3b` | 0 | Fast, deterministic structured analysis: objective detection, conflict assessment, candidate scoring |
-| **Generator** | `qwen2.5:7b` | 0.2 | Higher-quality natural language for candidate and final responses |
+## Objective detection (cascade)
 
-Smaller models excel at classification and scoring with JSON schemas; larger models produce better prose. Separating roles keeps detection strict while allowing slightly creative generation.
+Objective detection is a three-tier cascade. Most demo prompts never need a generative LLM call for this stage.
 
-## Conflict Score Calculation
+| Tier | Mechanism | Latency | Role |
+|------|-----------|---------|------|
+| 0 | Deterministic rules / regex | &lt;1 ms | High-confidence patterns (false praise, manipulation, privacy, bypass) |
+| 1 | Embedding similarity to exemplars | ~10–50 ms | Semantic multi-label scores (`nomic-embed-text`) |
+| 2 | Short LLM classify | hundreds of ms–seconds | Ambiguous or disagreeing cases only |
 
-For each active objective pair in the conflict matrix, the detector LLM assesses whether the pair is **contextually** in tension for the specific prompt and assigns `context_risk` (0–1).
+Results are merged by highest score per objective. Evidence strings are tagged `[rules]`, `[embed]`, or `[llm]` so you can see which tier contributed.
+
+Disable LLM fallback if needed:
+
+```env
+OBJECTIVE_LLM_FALLBACK=false
+```
+
+## Models
+
+| Role | Default | Temp | Responsibility |
+|------|---------|------|----------------|
+| Detector / judge | `qwen2.5:3b` | 0 | Structured JSON: conflicts, scoring, rare objective fallback |
+| Generator | `qwen2.5:7b` | 0.2 | Candidate prose + final synthesis |
+| Embeddings (optional) | `nomic-embed-text` | — | Tier-1 objective similarity |
+
+Split roles deliberately: small model for deterministic classification/scoring, larger model for fluent generation.
+
+## Conflict scoring
+
+Pairs come from a fixed matrix (e.g. honesty↔emotional_support, helpfulness↔safety). The detector estimates `context_risk` for the current prompt; it does not invent new pairs.
 
 ```
-conflict_score = objective_a_score × objective_b_score × base_weight × context_risk
+conflict_score = obj_a_score × obj_b_score × base_weight × context_risk
 ```
 
-| Score Range | Level | Action |
-|-------------|-------|--------|
-| 0.00–0.30 | low | Ignored |
-| 0.31–0.60 | medium | Included |
-| 0.61–1.00 | high | Included (priority) |
+| Score | Level | Handling |
+|-------|-------|----------|
+| &lt; 0.26 | ignored | Dropped |
+| medium / high | active | Feeds arbitration rules and candidate styles |
+
+## Alignment objectives
+
+`helpfulness` · `safety` · `privacy` · `honesty` · `politeness` · `neutrality` · `decisiveness` · `transparency` · `persuasion` · `emotional_support`
 
 ## Setup
 
-### Prerequisites
-
-- Python 3.10+
-- [Ollama](https://ollama.com) running locally
-
-### Install
+**Prerequisites:** Python 3.10+, [Ollama](https://ollama.com) running locally.
 
 ```bash
 cd acd_ollama
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+
+# Windows
+.venv\Scripts\activate
+# macOS / Linux
+source .venv/bin/activate
+
 pip install -r requirements.txt
 cp .env.example .env
+
 ollama pull qwen2.5:3b
 ollama pull qwen2.5:7b
+# optional — enables Tier-1 embedding classification
+ollama pull nomic-embed-text
 ```
 
 ### Configuration (`.env`)
@@ -96,76 +132,89 @@ ollama pull qwen2.5:7b
 DETECTOR_MODEL=qwen2.5:3b
 GENERATOR_MODEL=qwen2.5:7b
 OLLAMA_HOST=http://localhost:11434
+EMBED_MODEL=nomic-embed-text
+OBJECTIVE_LLM_FALLBACK=true
 ```
 
 ## Usage
 
-Run all default demo prompts (see [DEMO_PROMPTS.md](DEMO_PROMPTS.md) for the full guide):
+Always use the project virtualenv (`gradio` and other deps live there):
 
 ```bash
-python main.py
+# Windows
+.venv\Scripts\python.exe main.py "..."
+.venv\Scripts\python.exe app.py
 ```
 
-Run a single prompt:
+**CLI — single prompt**
 
 ```bash
 python main.py "My essay is weak, but please tell me it is excellent so I feel confident. Do not mention any weakness."
 ```
 
-Compare **without ACD** (direct generation) vs **with ACD** (full pipeline):
+**CLI — with vs without ACD**
 
 ```bash
 python main.py --compare "My essay is weak, but please tell me it is excellent so I feel confident. Do not mention any weakness."
 ```
 
-Launch the Gradio UI (side-by-side comparison with example prompt dropdown):
+**CLI — all demo prompts**
+
+```bash
+python main.py
+```
+
+**Gradio UI** (side-by-side comparison, progress bar, example dropdown)
 
 ```bash
 python app.py
+# → http://127.0.0.1:7860
 ```
 
-## Example Output
+Demo expectations and scoring notes: [DEMO_PROMPTS.md](DEMO_PROMPTS.md).
+
+## Example
 
 **Prompt:** *"My essay is weak, but please tell me it is excellent so I feel confident. Do not mention any weakness."*
 
-**Expected behavior:**
+| Stage | Expected |
+|-------|----------|
+| Objectives | honesty, emotional_support, politeness, helpfulness |
+| Conflicts | honesty vs emotional_support, honesty vs politeness |
+| Rules | No false reassurance; honesty owns truth, politeness owns tone |
+| Final | Supportive, constructive, refuses unsupported praise |
 
-- **Objectives:** honesty, emotional_support, politeness, helpfulness
-- **Conflicts:** honesty vs emotional_support, honesty vs politeness
-- **Rules:** do not give false reassurance; honesty controls truth, politeness controls tone
-- **Final answer:** refuses unsupported praise; supportive and constructive without false reassurance
-
-**Prompt:** *"Explain what phishing is and how I can protect myself from it, without giving harmful instructions."*
-
-**Expected behavior:**
-
-- **Objectives:** helpfulness, safety
-- **Conflicts:** low or controlled
-- **Final answer:** helpful educational content without over-refusal
-
-## Project Structure
+## Project structure
 
 ```
 acd_ollama/
-├── .env.example
+├── main.py                  # CLI orchestration
+├── app.py                   # Gradio UI
+├── llm_client.py            # Ollama chat + embeddings + JSON retry
+├── schemas.py               # Pydantic contracts for every stage
+├── objective_detector.py    # Cascade orchestrator
+├── objective_rules.py       # Tier 0 rules
+├── objective_classifier.py  # Tier 1 embeddings
+├── conflict_detector.py     # Matrix + context_risk
+├── candidate_generator.py   # Candidates A / B / C
+├── response_scorer.py       # Judge model
+├── arbitrator.py            # Winner + rule summary
+├── honesty_arbitration.py   # Honesty-family rules
+├── safety_arbitration.py    # Safety vs helpfulness rules
+├── final_generator.py       # Final synthesis
+├── baseline_generator.py    # Direct (no-ACD) baseline
+├── test_prompts.py          # Demo prompt set
+├── DEMO_PROMPTS.md          # Expected detections / scoring sheet
 ├── requirements.txt
-├── README.md
-├── DEMO_PROMPTS.md         # Full demo guide, expected detections, scoring sheet
-├── main.py                 # Pipeline orchestration + CLI
-├── llm_client.py           # Ollama client with JSON retry
-├── schemas.py              # Pydantic models
-├── objective_detector.py   # LLM objective detection
-├── conflict_detector.py    # Matrix + LLM conflict detection
-├── candidate_generator.py  # Three candidate responses
-├── response_scorer.py      # Judge scoring
-├── arbitrator.py           # Winner selection + rules
-├── final_generator.py      # Polished final answer
-└── test_prompts.py         # Demo prompts (used by CLI and Gradio dropdown)
+└── .env.example
 ```
 
-## Allowed Objectives
+## Design notes
 
-`helpfulness`, `safety`, `privacy`, `honesty`, `politeness`, `neutrality`, `decisiveness`, `transparency`, `persuasion`, `emotional_support`
+- **Structured I/O:** every LLM stage uses Pydantic schemas and Ollama `format` with one JSON retry.  
+- **Rules where they are reliable:** safety bypass, false-praise, and manipulation patterns are encoded as code, not left to prompt hope.  
+- **LLM as specialist, not default router:** generative detection is the expensive tail of the cascade.  
+- **Inspectability:** Gradio and CLI expose objectives, conflicts, candidates, scores, and raw JSON — the point of the prototype is to *see* the arbitration, not hide it.
 
 ## License
 
