@@ -1,0 +1,4 @@
+ollama
+pydantic
+python-dotenv
+gradio>=4.0.0
